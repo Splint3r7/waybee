@@ -1,0 +1,227 @@
+#!/bin/bash
+set -euo pipefail
+
+# --- Color variables ---
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+RED='\033[0;31m'
+CYAN='\033[0;36m'
+RESET='\033[0m'
+
+# --- Defaults ---
+INPUT_FILE=""
+DOMAIN=""
+OUTPUT_FILE=""
+SILENT=false
+TMPFILE=""
+DOMAIN_TMPFILE=""
+
+# --- Cleanup trap ---
+cleanup() {
+    [[ -n "$TMPFILE" && -f "$TMPFILE" ]] && rm -f "$TMPFILE"
+    [[ -n "$DOMAIN_TMPFILE" && -f "$DOMAIN_TMPFILE" ]] && rm -f "$DOMAIN_TMPFILE"
+}
+trap cleanup EXIT
+
+# --- Logging ---
+log() {
+    $SILENT && return
+    local color="$1"; shift
+    printf "${color}[%s] %s${RESET}\n" "$(date '+%H:%M:%S')" "$*"
+}
+log_info()  { log "$CYAN"   "$*"; }
+log_ok()    { log "$GREEN"  "$*"; }
+log_warn()  { log "$YELLOW" "$*"; }
+log_err()   { log "$RED"    "$*"; }
+
+# --- Usage ---
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") (-i <input_file> | -d <domain>) [-o <output_file>] [-s]
+
+Options:
+  -i, --input    Input file with domains (one per line)
+  -d, --domain   Single domain to scan
+  -o, --output   Output file for results (default: <input>_results.txt or <domain>_results.txt)
+  -s, --silent   Suppress all console output, only write results
+  -h, --help     Show this help message
+
+Either -i or -d is required.
+EOF
+    exit 1
+}
+
+# --- Parse arguments ---
+[[ $# -eq 0 ]] && usage
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -i|--input)  INPUT_FILE="$2"; shift 2 ;;
+        -d|--domain) DOMAIN="$2"; shift 2 ;;
+        -o|--output) OUTPUT_FILE="$2"; shift 2 ;;
+        -s|--silent) SILENT=true; shift ;;
+        -h|--help)   usage ;;
+        *) echo "Unknown option: $1"; usage ;;
+    esac
+done
+
+# --- Validate input ---
+if [[ -n "$INPUT_FILE" && -n "$DOMAIN" ]]; then
+    echo "Error: Use either -i or -d, not both"
+    usage
+fi
+if [[ -z "$INPUT_FILE" && -z "$DOMAIN" ]]; then
+    echo "Error: Either -i / --input or -d / --domain is required"
+    usage
+fi
+
+if [[ -n "$DOMAIN" ]]; then
+    DOMAIN_TMPFILE=$(mktemp)
+    echo "$DOMAIN" > "$DOMAIN_TMPFILE"
+    INPUT_FILE="$DOMAIN_TMPFILE"
+    [[ -z "$OUTPUT_FILE" ]] && OUTPUT_FILE="${DOMAIN}_results.txt"
+else
+    if [[ ! -f "$INPUT_FILE" ]]; then
+        echo "Error: Input file '$INPUT_FILE' not found"
+        exit 1
+    fi
+    if [[ ! -s "$INPUT_FILE" ]]; then
+        echo "Error: Input file '$INPUT_FILE' is empty"
+        exit 1
+    fi
+    [[ -z "$OUTPUT_FILE" ]] && OUTPUT_FILE="${INPUT_FILE}_results.txt"
+fi
+
+# --- Temp file for collecting all URLs before dedup ---
+TMPFILE=$(mktemp)
+
+# --- Fetch latest Common Crawl index ---
+CC_INDEX="CC-MAIN-2024-10"  # fallback
+log_info "Fetching latest Common Crawl index..."
+LATEST=$(curl -s --max-time 30 "https://commoncrawl.org/latest-crawl" 2>/dev/null | grep -oE 'CC-MAIN-[0-9]{4}-[0-9]{2}' | head -1 || true)
+if [[ -n "$LATEST" ]]; then
+    CC_INDEX="$LATEST"
+    log_ok "Using Common Crawl index: $CC_INDEX"
+else
+    log_warn "Could not fetch latest index, falling back to $CC_INDEX"
+fi
+
+# --- VirusTotal API key ---
+VT_API_KEY="${VT_API_KEY:-}"
+if [[ -z "$VT_API_KEY" ]]; then
+    log_warn "VT_API_KEY not set — VirusTotal lookups will be skipped"
+fi
+
+# --- Extension filter pattern ---
+EXT_FILTER='\.(jpg|jpeg|png|gif|svg|ico|ttf|eot|woff|woff2|htc|mp4|mp3|avi|mov|webp|bmp)$'
+
+# --- Summary data ---
+SUMMARY_LINES=""
+
+TOTAL_DOMAINS=$(wc -l < "$INPUT_FILE" | tr -d ' ')
+DOMAIN_NUM=0
+TOTAL_RAW=0
+
+while IFS= read -r domain; do
+    [[ -z "$domain" ]] && continue
+    DOMAIN_NUM=$((DOMAIN_NUM + 1))
+
+    log_info "Processing domain $DOMAIN_NUM/$TOTAL_DOMAINS: $domain"
+
+    # --- Wayback Machine ---
+    log_info "  [Wayback] Starting..."
+    WAYBACK_OUT=$(curl -s --max-time 120 \
+        "http://web.archive.org/cdx/search/cdx?url=${domain}/*&output=plain&fl=original&collapse=urlkey&filter=statuscode:200" 2>/dev/null || true)
+    if [[ -n "$WAYBACK_OUT" ]]; then
+        WAYBACK_URLS=$(echo "$WAYBACK_OUT" | grep -Evi "$EXT_FILTER" || true)
+        WB_COUNT=$(echo "$WAYBACK_URLS" | grep -c . || true)
+        if [[ $WB_COUNT -gt 0 ]]; then
+            echo "$WAYBACK_URLS" >> "$TMPFILE"
+        fi
+    else
+        WB_COUNT=0
+        log_err "  [Wayback] Failed or returned empty response"
+    fi
+    TOTAL_RAW=$((TOTAL_RAW + WB_COUNT))
+    log_ok "  [Wayback] Found $WB_COUNT URLs"
+
+    # --- Common Crawl ---
+    log_info "  [CommonCrawl] Starting (index: $CC_INDEX)..."
+    CC_OUT=$(curl -s --max-time 120 \
+        "http://index.commoncrawl.org/${CC_INDEX}-index?url=${domain}/*&output=json" 2>/dev/null || true)
+    if [[ -n "$CC_OUT" ]]; then
+        CC_URLS=$(echo "$CC_OUT" | jq -r '.url // empty' 2>/dev/null | grep -Evi "$EXT_FILTER" || true)
+        CC_COUNT=$(echo "$CC_URLS" | grep -c . || true)
+        if [[ $CC_COUNT -gt 0 ]]; then
+            echo "$CC_URLS" >> "$TMPFILE"
+        fi
+    else
+        CC_COUNT=0
+        log_err "  [CommonCrawl] Failed or returned empty response"
+    fi
+    TOTAL_RAW=$((TOTAL_RAW + CC_COUNT))
+    log_ok "  [CommonCrawl] Found $CC_COUNT URLs"
+
+    # --- VirusTotal ---
+    if [[ -n "$VT_API_KEY" ]]; then
+        log_info "  [VirusTotal] Starting..."
+        VT_OUT=$(curl -s --max-time 120 \
+            "https://www.virustotal.com/vtapi/v2/domain/report?apikey=${VT_API_KEY}&domain=${domain}" 2>/dev/null || true)
+        if [[ -n "$VT_OUT" ]]; then
+            VT_URLS=$(echo "$VT_OUT" | jq --raw-output -r '.undetected_urls[]? | .[]' 2>/dev/null | grep 'http' | grep -Evi "$EXT_FILTER" || true)
+            VT_COUNT=$(echo "$VT_URLS" | grep -c . || true)
+            if [[ $VT_COUNT -gt 0 ]]; then
+                echo "$VT_URLS" >> "$TMPFILE"
+            fi
+        else
+            VT_COUNT=0
+            log_err "  [VirusTotal] Failed or returned empty response"
+        fi
+        TOTAL_RAW=$((TOTAL_RAW + VT_COUNT))
+        log_ok "  [VirusTotal] Found $VT_COUNT URLs"
+    else
+        VT_COUNT=0
+    fi
+
+    # --- AlienVault OTX ---
+    log_info "  [AlienVault] Starting..."
+    AV_OUT=$(curl -s --max-time 120 \
+        "https://otx.alienvault.com/api/v1/indicators/hostname/${domain}/url_list?page_num=0" 2>/dev/null || true)
+    if [[ -n "$AV_OUT" ]]; then
+        AV_URLS=$(echo "$AV_OUT" | jq -r '.url_list[]?.url // empty' 2>/dev/null | grep -Evi "$EXT_FILTER" || true)
+        AV_COUNT=$(echo "$AV_URLS" | grep -c . || true)
+        if [[ $AV_COUNT -gt 0 ]]; then
+            echo "$AV_URLS" >> "$TMPFILE"
+        fi
+    else
+        AV_COUNT=0
+        log_err "  [AlienVault] Failed or returned empty response"
+    fi
+    TOTAL_RAW=$((TOTAL_RAW + AV_COUNT))
+    log_ok "  [AlienVault] Found $AV_COUNT URLs"
+
+    # Store summary row for this domain
+    SUMMARY_LINES="${SUMMARY_LINES}${domain}|${WB_COUNT}|${CC_COUNT}|${VT_COUNT}|${AV_COUNT}
+"
+
+done < "$INPUT_FILE"
+
+# --- Deduplicate and write output ---
+sort -u "$TMPFILE" > "$OUTPUT_FILE"
+TOTAL_UNIQUE=$(wc -l < "$OUTPUT_FILE" | tr -d ' ')
+
+# --- Summary ---
+if ! $SILENT; then
+    echo ""
+    log_info "========== Summary =========="
+    printf "${CYAN}%-30s %10s %10s %10s %10s${RESET}\n" "Domain" "Wayback" "CC" "VT" "AV"
+    printf "%-30s %10s %10s %10s %10s\n" "------------------------------" "----------" "----------" "----------" "----------"
+    echo "$SUMMARY_LINES" | while IFS='|' read -r s_domain s_wb s_cc s_vt s_av; do
+        [[ -z "$s_domain" ]] && continue
+        printf "%-30s %10s %10s %10s %10s\n" "$s_domain" "$s_wb" "$s_cc" "$s_vt" "$s_av"
+    done
+    echo ""
+    log_info "Total raw URLs collected: $TOTAL_RAW"
+    log_info "Total unique URLs after dedup: $TOTAL_UNIQUE"
+    log_ok "Results written to: $OUTPUT_FILE"
+fi
